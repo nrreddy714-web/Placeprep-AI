@@ -20,3 +20,11 @@ venv/
 # Uploaded files
 uploads/
 
+
+# Local database files
+placeprep_ai_backup.sql
+tidb-ca.pem
+
+# Local database files
+placeprep_ai_backup.sql
+tidb-ca.pem
