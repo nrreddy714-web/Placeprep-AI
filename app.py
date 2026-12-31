@@ -626,7 +626,7 @@ def ask_ai(prompt, json_mode=False):
                 "Content-Type": "application/json"
             },
             json=payload,
-            timeout=120
+            timeout=(10, 90)
         )
         response.raise_for_status()
         result = response.json()
@@ -1459,40 +1459,32 @@ def run_quiz(topic_type):
                     error = "Please select a valid question count."
                 else:
                     try:
-                        # Gemini may occasionally return fewer new questions or
-                        # repeat questions already stored. Retry generation and
-                        # then fill from unused questions in the existing bank.
+                        # Make one Gemini request per user action. The previous
+                        # retry loop could wait for two long API calls in a single
+                        # request and exceed the free Render instance's limits.
                         saved_ids = []
                         generation_errors = []
-                        for generation_attempt in range(2):
-                            remaining = selected_count - len(saved_ids)
-                            if remaining <= 0:
-                                break
-
-                            try:
-                                generated = generate_quiz_questions(
-                                    selected_topic,
-                                    selected_difficulty,
-                                    remaining
-                                )
-                                new_ids = store_generated_questions(
-                                    cursor,
-                                    selected_topic,
-                                    selected_difficulty,
-                                    generated
-                                )
-                                for question_id in new_ids:
-                                    if question_id not in saved_ids:
-                                        saved_ids.append(question_id)
-                                connection.commit()
-                            except Exception as generation_error:
-                                connection.rollback()
-                                generation_errors.append(str(generation_error))
-                                app.logger.warning(
-                                    "Question generation attempt %s failed: %s",
-                                    generation_attempt + 1,
-                                    generation_error
-                                )
+                        try:
+                            generated = generate_quiz_questions(
+                                selected_topic,
+                                selected_difficulty,
+                                selected_count
+                            )
+                            new_ids = store_generated_questions(
+                                cursor,
+                                selected_topic,
+                                selected_difficulty,
+                                generated
+                            )
+                            saved_ids.extend(new_ids)
+                            connection.commit()
+                        except Exception as generation_error:
+                            connection.rollback()
+                            generation_errors.append(str(generation_error))
+                            app.logger.warning(
+                                "Question generation failed: %s",
+                                generation_error
+                            )
 
                         # Fill any remaining slots with matching questions that
                         # have not already been selected for this round.
@@ -1543,8 +1535,8 @@ def run_quiz(topic_type):
                         connection.rollback()
                         app.logger.exception("AI practice question generation error")
                         error = (
-                            "Unable to generate questions. Make sure Gemini is running "
-                            "and the llama3.2:3b model is available. Please try again."
+                            "Unable to generate questions. Please check the Gemini API "
+                            "configuration in Render and try again."
                         )
 
             elif action == "submit":
