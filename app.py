@@ -85,7 +85,7 @@ app.config["SESSION_REFRESH_EACH_REQUEST"] = True
 
 # Cloud AI configuration. Set GEMINI_API_KEY in Render Environment Variables.
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
 
 # ==================================================
@@ -607,7 +607,7 @@ def ask_ai(prompt, json_mode=False):
 
     generation_config = {
         "temperature": 0.4 if json_mode else 0.7,
-        "maxOutputTokens": 4096 if json_mode else 4096
+        "maxOutputTokens": 2500 if json_mode else 3072
     }
     if json_mode:
         generation_config["responseMimeType"] = "application/json"
@@ -626,7 +626,7 @@ def ask_ai(prompt, json_mode=False):
                 "Content-Type": "application/json"
             },
             json=payload,
-            timeout=(10, 90)
+            timeout=(8, 45)
         )
         response.raise_for_status()
         result = response.json()
@@ -1100,7 +1100,7 @@ Rules:
                         error = "Your answer was generated, but the database is unavailable, so history was not saved."
             except Exception:
                 app.logger.exception("AI Learning Assistant error")
-                error = "Unable to generate an answer. Check that Gemini is running and try again."
+                error = "Unable to generate an answer. Check the Gemini API configuration in Render and try again."
 
     connection = get_db_connection()
     if connection:
@@ -1141,7 +1141,7 @@ Rules:
     return page("""
     <div class="card">
         <h1>AI Learning Assistant</h1>
-        <p>Learn concepts, write and debug code, practise questions and prepare for interviews with your local AI tutor.</p>
+        <p>Learn concepts, write and debug code, practise questions and prepare for interviews with your hosted AI tutor.</p>
 
         <form method="POST">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
@@ -1694,7 +1694,7 @@ def run_quiz(topic_type):
         <div class="container">
             <div class="card">
                 <h1>{{ title }}</h1>
-                <p>Choose a topic and difficulty. PlacePrep AI will create a fresh practice round using your local Gemini AI.</p>
+                <p>Choose a topic and difficulty. PlacePrep AI will create a fresh practice round using hosted Gemini AI.</p>
                 {% if error %}<p class="error">{{ error }}</p>{% endif %}
                 <form method="POST">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
