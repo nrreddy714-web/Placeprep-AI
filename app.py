@@ -83,8 +83,9 @@ app.config["SESSION_COOKIE_SECURE"] = (
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(minutes=30)
 app.config["SESSION_REFRESH_EACH_REQUEST"] = True
 
-OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
-OLLAMA_MODEL = "llama3.2:3b"
+# Cloud AI configuration. Set GEMINI_API_KEY in Render Environment Variables.
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
 
 
 # ==================================================
@@ -596,52 +597,83 @@ def format_ai_markdown(value):
     return ''.join(output)
 
 
-def ask_ollama(prompt, json_mode=False):
-    """Send a prompt to the local Ollama server and return its text response."""
-    payload = {
-        "model": OLLAMA_MODEL,
-        "prompt": prompt,
-        "stream": False,
-        "options": {
-            # Lower randomness and a right-sized output budget make local
-            # question generation noticeably faster while keeping variety.
-            "temperature": 0.4 if json_mode else 0.7,
-            "num_predict": 1800 if json_mode else 4096
-        }
+def ask_ai(prompt, json_mode=False):
+    """Generate text using Google's hosted Gemini API (works while the laptop is off)."""
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "Gemini AI is not configured. Add GEMINI_API_KEY in the Render Environment settings."
+        )
+
+    generation_config = {
+        "temperature": 0.4 if json_mode else 0.7,
+        "maxOutputTokens": 4096 if json_mode else 4096
     }
-    # Ollama's JSON output mode makes structured question generation much
-    # more reliable. Other AI features continue using the normal text mode.
     if json_mode:
-        payload["format"] = "json"
+        generation_config["responseMimeType"] = "application/json"
+
+    payload = {
+        "contents": [{"parts": [{"text": str(prompt)}]}],
+        "generationConfig": generation_config
+    }
+    url = GEMINI_API_URL.format(model=GEMINI_MODEL)
 
     try:
         response = requests.post(
-            OLLAMA_URL,
+            url,
+            headers={
+                "x-goog-api-key": api_key,
+                "Content-Type": "application/json"
+            },
             json=payload,
-            timeout=180
+            timeout=120
         )
         response.raise_for_status()
         result = response.json()
-    except requests.exceptions.ConnectionError as error:
-        raise RuntimeError(
-            "Cannot connect to Ollama at " + OLLAMA_URL + ". Start Ollama and try again."
-        ) from error
     except requests.exceptions.Timeout as error:
-        raise RuntimeError(
-            "Ollama took too long to respond. Try fewer questions or wait for the model to load."
-        ) from error
+        raise RuntimeError("Gemini AI took too long to respond. Please try again.") from error
     except requests.exceptions.HTTPError as error:
-        details = response.text[:1000] if "response" in locals() else str(error)
-        raise RuntimeError("Ollama returned an HTTP error: " + details) from error
-    except (ValueError, requests.exceptions.RequestException) as error:
-        raise RuntimeError("Could not read the Ollama response: " + str(error)) from error
+        # Do not include request headers or the API key in user-visible errors.
+        try:
+            details = response.json().get("error", {}).get("message", "")
+        except (ValueError, AttributeError):
+            details = ""
+        status = response.status_code
+        if status == 400:
+            message = "Gemini rejected the request. Please try a shorter prompt."
+        elif status == 401 or status == 403:
+            message = "Gemini API authentication failed. Check the GEMINI_API_KEY in Render Environment settings."
+        elif status == 404:
+            message = "The configured Gemini model was not found or is unavailable for this API key. Check GEMINI_MODEL."
+        elif status == 429:
+            message = "Gemini API quota or rate limit reached. Please wait and try again."
+        elif status >= 500:
+            message = "Gemini AI is temporarily unavailable. Please try again later."
+        else:
+            message = "Gemini API request failed (HTTP " + str(status) + ")."
+        app.logger.warning("Gemini API error %s: %s", status, details[:500])
+        raise RuntimeError(message) from error
+    except requests.exceptions.RequestException as error:
+        app.logger.exception("Gemini network request failed")
+        raise RuntimeError("Could not connect to Gemini AI. Please try again.") from error
+    except ValueError as error:
+        raise RuntimeError("Gemini returned an unreadable response. Please try again.") from error
 
-    answer = result.get("response", "")
-    if not isinstance(answer, str) or not answer.strip():
-        raise RuntimeError(
-            "Ollama returned an empty response. Confirm the configured model is available."
-        )
-    return answer.strip()
+    candidates = result.get("candidates", [])
+    if not candidates:
+        feedback = result.get("promptFeedback", {})
+        block_reason = feedback.get("blockReason", "")
+        if block_reason:
+            raise RuntimeError("Gemini could not answer this prompt because it was blocked by safety settings.")
+        raise RuntimeError("Gemini returned no answer. Please try again.")
+
+    parts = candidates[0].get("content", {}).get("parts", [])
+    answer = "\n".join(
+        part.get("text", "") for part in parts if isinstance(part, dict)
+    ).strip()
+    if not answer:
+        raise RuntimeError("Gemini returned an empty answer. Please try again.")
+    return answer
 
 
 # ==================================================
@@ -1038,7 +1070,7 @@ Rules:
 - For debugging, distinguish confirmed errors from possible causes and do not invent execution results.
 - Keep the answer focused and practical for college learning and placement preparation.
 """
-                answer = ask_ollama(prompt)
+                answer = ask_ai(prompt)
                 if not answer:
                     error = "The AI returned an empty response. Please try again."
                 else:
@@ -1068,7 +1100,7 @@ Rules:
                         error = "Your answer was generated, but the database is unavailable, so history was not saved."
             except Exception:
                 app.logger.exception("AI Learning Assistant error")
-                error = "Unable to generate an answer. Check that Ollama is running and try again."
+                error = "Unable to generate an answer. Check that Gemini is running and try again."
 
     connection = get_db_connection()
     if connection:
@@ -1209,7 +1241,7 @@ QUIZ_DIFFICULTIES = ["Easy", "Medium", "Hard"]
 def get_quiz_topics(cursor, topic_type):
     """Return the available topic names for the selected practice area."""
     # Always show all supported Computer Fundamentals topics. Questions for
-    # a newly selected topic can be generated by the existing Ollama flow.
+    # a newly selected topic can be generated by the existing Gemini flow.
     if topic_type == "computer":
         return COMPUTER_FUNDAMENTALS_TOPICS.copy()
 
@@ -1232,8 +1264,8 @@ def get_quiz_topics(cursor, topic_type):
     return topics or DEFAULT_APTITUDE_TOPICS.copy()
 
 
-def parse_ollama_question_response(raw_response):
-    """Parse and validate the JSON question list returned by Ollama."""
+def parse_ai_question_response(raw_response):
+    """Parse and validate the JSON question list returned by Gemini."""
     cleaned = (raw_response or "").strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.strip("`").strip()
@@ -1305,7 +1337,7 @@ def parse_ollama_question_response(raw_response):
 
 
 def generate_quiz_questions(topic, difficulty, question_count):
-    """Generate concise, fresh MCQs with the user's local Ollama model."""
+    """Generate concise, fresh MCQs with the hosted Gemini model."""
     prompt = f"""Create exactly {question_count} original placement-test MCQs.
 Topic: {topic}
 Difficulty: {difficulty}
@@ -1327,7 +1359,7 @@ Rules: exactly four distinct options per question; exactly one correct answer;
 correct_option must be A, B, C, or D; questions must be distinct and factually
 correct; do not repeat questions or merely change numbers; keep explanations brief.
 """
-    return parse_ollama_question_response(ask_ollama(prompt, json_mode=True))
+    return parse_ai_question_response(ask_ai(prompt, json_mode=True))
 
 
 def store_generated_questions(cursor, topic, difficulty, questions):
@@ -1427,7 +1459,7 @@ def run_quiz(topic_type):
                     error = "Please select a valid question count."
                 else:
                     try:
-                        # Ollama may occasionally return fewer new questions or
+                        # Gemini may occasionally return fewer new questions or
                         # repeat questions already stored. Retry generation and
                         # then fill from unused questions in the existing bank.
                         saved_ids = []
@@ -1486,13 +1518,13 @@ def run_quiz(topic_type):
                         if len(saved_ids) < selected_count:
                             if generation_errors and not saved_ids:
                                 error = (
-                                    "Ollama could not create questions: "
+                                    "Gemini could not create questions: "
                                     + generation_errors[-1]
                                 )
                             else:
                                 error = (
                                     f"Only {len(saved_ids)} unused questions are available "
-                                    f"for this topic and difficulty. Ollama may have repeated "
+                                    f"for this topic and difficulty. Gemini may have repeated "
                                     f"questions. Try another difficulty or topic, or generate "
                                     f"a smaller round."
                                 )
@@ -1511,7 +1543,7 @@ def run_quiz(topic_type):
                         connection.rollback()
                         app.logger.exception("AI practice question generation error")
                         error = (
-                            "Unable to generate questions. Make sure Ollama is running "
+                            "Unable to generate questions. Make sure Gemini is running "
                             "and the llama3.2:3b model is available. Please try again."
                         )
 
@@ -1670,7 +1702,7 @@ def run_quiz(topic_type):
         <div class="container">
             <div class="card">
                 <h1>{{ title }}</h1>
-                <p>Choose a topic and difficulty. PlacePrep AI will create a fresh practice round using your local Ollama AI.</p>
+                <p>Choose a topic and difficulty. PlacePrep AI will create a fresh practice round using your local Gemini AI.</p>
                 {% if error %}<p class="error">{{ error }}</p>{% endif %}
                 <form method="POST">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
@@ -1828,11 +1860,11 @@ def mock_interview():
                         'Return only JSON with keys question, options (A,B,C,D), '
                         'correct_option and explanation. Exactly four plausible options and one correct answer.'
                     )
-                    raw = ask_ollama(prompt, json_mode=True)
+                    raw = ask_ai(prompt, json_mode=True)
                     parsed_raw = json.loads(raw)
                     if isinstance(parsed_raw, dict) and "question" in parsed_raw:
                         parsed_raw = {"questions": [parsed_raw]}
-                    item = parse_ollama_question_response(json.dumps(parsed_raw))[0]
+                    item = parse_ai_question_response(json.dumps(parsed_raw))[0]
                     question = item["question_text"]
                     options = {"A": item["option_a"], "B": item["option_b"],
                                "C": item["option_c"], "D": item["option_d"]}
@@ -1843,7 +1875,7 @@ def mock_interview():
                         f"Generate one realistic {level} level {interview_type} placement interview question "
                         "for a BCA student. Return only the question, without an answer or introduction."
                     )
-                    question = ask_ollama(prompt).strip()
+                    question = ask_ai(prompt).strip()
                     options = {}
                     session.pop("interview_correct_option", None)
                     session.pop("interview_explanation", None)
@@ -1860,7 +1892,7 @@ def mock_interview():
                 feedback, score = "", None
             except Exception:
                 app.logger.exception("Interview question generation error")
-                error = "Unable to generate the interview question. Please check Ollama and try again."
+                error = "Unable to generate the interview question. Please check Gemini and try again."
 
         elif action == "evaluate":
             question = request.form.get("question", "").strip()
@@ -1904,7 +1936,7 @@ WEAKNESSES: [two specific gaps or state none]
 IMPROVEMENTS: [actionable suggestions]
 IMPROVED SAMPLE ANSWER: [a clear model answer]
 Do not give an inflated score. Evaluate relevance, correctness, clarity and completeness."""
-                        feedback = ask_ollama(prompt)
+                        feedback = ask_ai(prompt)
                         score = None
                         for line in feedback.splitlines():
                             if line.strip().upper().startswith("SCORE:"):
@@ -2071,7 +2103,7 @@ Return a clearly structured report with these exact sections:
 
 Use concise headings and bullet points. Be encouraging but honest.
 """
-                result = ask_ollama(prompt)
+                result = ask_ai(prompt)
 
             except Exception as exc:
                 app.logger.exception("Resume analysis error")
@@ -2907,7 +2939,7 @@ Include all these sections with clear headings:
 Keep it actionable, avoid unrealistic timelines, and explain unfamiliar terms briefly.
 """
                     try:
-                        roadmap = ask_ollama(prompt)
+                        roadmap = ask_ai(prompt)
                         if not roadmap:
                             error = "The AI returned an empty response. Please try again."
                         else:
@@ -2923,7 +2955,7 @@ Keep it actionable, avoid unrealistic timelines, and explain unfamiliar terms br
                     except Exception:
                         connection.rollback()
                         app.logger.exception("AI Career Roadmap generation or save failed")
-                        error = "Unable to generate or save your roadmap. Check Ollama and the Flask terminal."
+                        error = "Unable to generate or save your roadmap. Check Gemini and the Flask terminal."
 
             if not roadmap:
                 cursor.execute("""
